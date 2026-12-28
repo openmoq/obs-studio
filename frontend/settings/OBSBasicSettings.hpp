@@ -126,6 +126,8 @@ private:
 	std::vector<FFmpegFormat> formats;
 
 	OBSPropertiesView *streamProperties = nullptr;
+	OBSPropertiesView *servicePropertiesView = nullptr;
+	QString servicePropertiesId;
 	OBSPropertiesView *streamEncoderProps = nullptr;
 	OBSPropertiesView *recordEncoderProps = nullptr;
 
@@ -247,6 +249,10 @@ private:
 	inline bool IsWHIP() const;
 	int findService(const std::function<bool(const ServiceItemData &)> &predicate);
 	void LoadServices(bool showAll);
+	void loadServicePropertiesView();
+	void clearServicePropertiesView();
+	OBSData seedServicePropertiesSettings(const char *serviceId) const;
+	void mergeServiceProperties(obs_data_t *settings);
 	void OnOAuthStreamKeyConnected();
 	void OnAuthConnected();
 	QString lastService;

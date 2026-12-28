@@ -9,11 +9,13 @@
 #endif
 #include <widgets/OBSBasic.hpp>
 
+#include <properties-view.hpp>
 #include <qt-wrappers.hpp>
 
 #include <QUuid>
 
 #include <algorithm>
+#include <array>
 #include <vector>
 
 static const QUuid &CustomServerUUID()
@@ -88,6 +90,8 @@ void OBSBasicSettings::InitStreamPage()
 
 	ui->connectedAccountLabel->setVisible(false);
 	ui->connectedAccountText->setVisible(false);
+
+	ui->servicePropertiesGroupBox->setVisible(false);
 
 	int vertSpacing = ui->topStreamLayout->verticalSpacing();
 
@@ -267,6 +271,13 @@ void OBSBasicSettings::LoadStream1Settings()
 			idx = 0;
 		}
 		ui->server->setCurrentIndex(idx);
+	} else {
+		int idx = ui->server->findData(QString::fromUtf8(server));
+		if (idx == -1 && server && *server) {
+			ui->server->insertItem(0, server, server);
+			idx = 0;
+		}
+		ui->server->setCurrentIndex(idx);
 	}
 
 	if (use_custom_server) {
@@ -282,6 +293,8 @@ void OBSBasicSettings::LoadStream1Settings()
 	}
 
 	ServiceChanged(true);
+
+	loadServicePropertiesView();
 
 	UpdateKeyLink();
 	UpdateMoreInfoLink();
@@ -339,6 +352,8 @@ void OBSBasicSettings::SaveStream1Settings()
 
 	OBSDataAutoRelease settings = obs_data_create();
 
+	mergeServiceProperties(settings);
+
 	if (!customServer && customServiceTypeId.isEmpty()) {
 		obs_data_set_string(settings, "service", QT_TO_UTF8(ui->service->currentText()));
 		obs_data_set_string(settings, "protocol", QT_TO_UTF8(protocol));
@@ -350,7 +365,9 @@ void OBSBasicSettings::SaveStream1Settings()
 			obs_data_set_string(settings, "server", QT_TO_UTF8(ui->server->currentData().toString()));
 		}
 	} else {
-		obs_data_set_string(settings, "server", QT_TO_UTF8(ui->customServer->text().trimmed()));
+		const QString server{ui->serverStackedWidget->currentIndex() == 0 ? ui->server->currentData().toString()
+										  : ui->customServer->text().trimmed()};
+		obs_data_set_string(settings, "server", QT_TO_UTF8(server));
 		obs_data_set_bool(settings, "use_auth", ui->useAuth->isChecked());
 		if (ui->useAuth->isChecked()) {
 			obs_data_set_string(settings, "username", QT_TO_UTF8(ui->authUsername->text()));
@@ -603,6 +620,123 @@ void OBSBasicSettings::LoadServices(bool showAll)
 	ui->service->blockSignals(false);
 }
 
+namespace {
+
+// Mandatory keys, cannot be re-declared or overwritten by custom service props
+constexpr std::array kFrontendOwnedServiceKeys{"server",   "key",      "bearer_token",
+					       "use_auth", "username", "password",
+					       "service",  "protocol", "using_custom_server",
+					       "bwtest"};
+
+obs_properties_t *createServiceProperties(const char *serviceId)
+{
+	OBSServiceAutoRelease service{obs_service_create_private(serviceId, "temp", nullptr)};
+	return obs_service_properties(service);
+}
+
+obs_properties_t *createFilteredServiceProperties(const char *serviceId)
+{
+	obs_properties_t *props = createServiceProperties(serviceId);
+
+	for (const char *name : kFrontendOwnedServiceKeys) {
+		obs_properties_remove_by_name(props, name);
+	}
+
+	return props;
+}
+
+obs_properties_t *getServiceCustomProperties(void *typeData)
+{
+	return createFilteredServiceProperties(static_cast<const char *>(typeData));
+}
+
+bool serviceHasCustomProperties(const char *serviceId)
+{
+	OBSProperties props = createFilteredServiceProperties(serviceId);
+	return obs_properties_first(props) != nullptr;
+}
+
+bool serviceHasServerList(const char *serviceId)
+{
+	OBSProperties properties{createServiceProperties(serviceId)};
+	return obs_property_get_type(obs_properties_get(properties, "server")) == OBS_PROPERTY_LIST;
+}
+
+} // namespace
+
+void OBSBasicSettings::loadServicePropertiesView()
+{
+	clearServicePropertiesView();
+
+	if (!isCustomServiceType()) {
+		return;
+	}
+
+	const QString serviceId = getCustomServiceTypeId();
+	const QByteArray serviceIdUtf8 = serviceId.toUtf8();
+
+	if (!serviceHasCustomProperties(serviceIdUtf8.constData())) {
+		return;
+	}
+
+	OBSData settings = seedServicePropertiesSettings(serviceIdUtf8.constData());
+
+	servicePropertiesView =
+		new OBSPropertiesView(settings, serviceIdUtf8.constData(), getServiceCustomProperties, 170);
+
+	servicePropertiesView->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+	servicePropertiesView->setScrolling(false);
+	servicePropertiesId = serviceId;
+
+	connect(servicePropertiesView, &OBSPropertiesView::Changed, this, &OBSBasicSettings::Stream1Changed);
+
+	ui->servicePropertiesLayout->addWidget(servicePropertiesView);
+	ui->servicePropertiesGroupBox->setVisible(true);
+}
+
+void OBSBasicSettings::clearServicePropertiesView()
+{
+	delete servicePropertiesView;
+	servicePropertiesView = nullptr;
+	servicePropertiesId.clear();
+	ui->servicePropertiesGroupBox->setVisible(false);
+}
+
+OBSData OBSBasicSettings::seedServicePropertiesSettings(const char *serviceId) const
+{
+	OBSDataAutoRelease settings = obs_service_defaults(serviceId);
+	if (!settings) {
+		settings = obs_data_create();
+	}
+
+	obs_service_t *activeService = main->GetService();
+	const char *activeServiceId = activeService ? obs_service_get_type(activeService) : nullptr;
+	if (activeServiceId && strcmp(serviceId, activeServiceId) == 0) {
+		OBSDataAutoRelease activeSettings = obs_service_get_settings(activeService);
+		obs_data_apply(settings, activeSettings);
+	}
+
+	for (const char *name : kFrontendOwnedServiceKeys) {
+		obs_data_erase(settings, name);
+	}
+
+	return settings.Get();
+}
+
+void OBSBasicSettings::mergeServiceProperties(obs_data_t *settings)
+{
+	if (!servicePropertiesView || servicePropertiesId.isEmpty() ||
+	    servicePropertiesId != getCustomServiceTypeId()) {
+		return;
+	}
+
+	obs_data_t *props = servicePropertiesView->GetSettings();
+
+	OBSDataAutoRelease defaults = obs_data_get_defaults(props);
+	obs_data_apply(settings, defaults);
+	obs_data_apply(settings, props);
+}
+
 static inline bool is_auth_service(const std::string &service)
 {
 	return Auth::AuthType(service) != Auth::Type::None;
@@ -678,6 +812,8 @@ void OBSBasicSettings::on_service_currentIndexChanged(int idx)
 
 	ServiceChanged();
 
+	loadServicePropertiesView();
+
 	UpdateMoreInfoLink();
 	UpdateServerList();
 	UpdateKeyLink();
@@ -729,6 +865,7 @@ void OBSBasicSettings::ServiceChanged(bool resetFields)
 	std::string service = ui->service->currentText().toStdString();
 	bool custom = IsCustomService();
 	bool customServiceType = isCustomServiceType();
+	bool serverList{customServiceType && serviceHasServerList(QT_TO_UTF8(getCustomServiceTypeId()))};
 
 	ui->disconnectAccount->setVisible(false);
 	ui->bandwidthTestEnable->setVisible(false);
@@ -752,7 +889,7 @@ void OBSBasicSettings::ServiceChanged(bool resetFields)
 	if (custom || customServiceType) {
 		ui->destinationLayout->insertRow(1, ui->serverLabel, ui->serverStackedWidget);
 
-		ui->serverStackedWidget->setCurrentIndex(1);
+		ui->serverStackedWidget->setCurrentIndex(serverList ? 0 : 1);
 		ui->serverStackedWidget->setVisible(true);
 		ui->serverLabel->setVisible(true);
 		on_useAuth_toggled();
@@ -833,6 +970,13 @@ void OBSBasicSettings::UpdateServerList()
 
 	obs_property_t *servers = obs_properties_get(props, "server");
 
+	OBSProperties serviceProperties;
+	const QByteArray serviceId{getCustomServiceTypeId().toUtf8()};
+	if (isCustomServiceType() && serviceHasServerList(serviceId.constData())) {
+		serviceProperties = createServiceProperties(serviceId.constData());
+		servers = obs_properties_get(serviceProperties, "server");
+	}
+
 	ui->server->clear();
 
 	size_t servers_count = obs_property_list_item_count(servers);
@@ -884,6 +1028,8 @@ OBSService OBSBasicSettings::SpawnTempService()
 	}
 
 	OBSDataAutoRelease settings = obs_data_create();
+
+	mergeServiceProperties(settings);
 
 	if (!custom && customServiceTypeId.isEmpty()) {
 		obs_data_set_string(settings, "service", QT_TO_UTF8(ui->service->currentText()));
